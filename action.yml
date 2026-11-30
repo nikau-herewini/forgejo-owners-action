@@ -16,4 +16,9 @@ runs:
         OWNERS_TOKEN: ${{ inputs.token }}
         OWNERS_MODE: ${{ inputs.mode }}
         OWNERS_ACTION_DIR: ${{ github.action_path }}
-      run: node "$OWNERS_ACTION_DIR/dist/index.cjs"
+      run: |
+        if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' 2>/dev/null; then
+          echo 'Owner coverage could not be evaluated: Install Node.js 22 or later on the runner or use a Node.js 22+ job container.' >&2
+          exit 1
+        fi
+        node "$OWNERS_ACTION_DIR/dist/index.cjs"

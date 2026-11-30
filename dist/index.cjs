@@ -9138,12 +9138,30 @@ var require_dist = __commonJS({
 // src/main.ts
 var import_promises = require("node:fs/promises");
 
+// src/diagnostics.ts
+var Diagnostic = class extends Error {
+};
+function detail(error) {
+  return error instanceof Diagnostic ? error.message : "Unexpected internal error. Report this to the action maintainer.";
+}
+function at(stage, run) {
+  try {
+    return run();
+  } catch (error) {
+    throw new Diagnostic(`${stage}: ${detail(error)}`);
+  }
+}
+function systemCode(error, allowed) {
+  if (!error || typeof error !== "object" || !("code" in error) || typeof error.code !== "string") return;
+  return allowed.includes(error.code) ? error.code : void 0;
+}
+
 // src/policy.ts
 var import_picomatch = __toESM(require_picomatch2(), 1);
 var import_yaml = __toESM(require_dist(), 1);
 var POLICY_PATH = ".forgejo/owners.yml";
-function record(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected an object.");
+function record(value, where) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Diagnostic(`Expected an object at ${where}.`);
   return value;
 }
 function positiveInt(value) {
@@ -9152,49 +9170,57 @@ function positiveInt(value) {
 function login(value) {
   return typeof value === "string" && /^[A-Za-z0-9_.-]+$/.test(value);
 }
-function account(value) {
-  const item = record(value);
-  if (!positiveInt(item.id) || !login(item.login)) throw new Error("Invalid Forgejo account.");
+function account(value, where) {
+  const item = record(value, where);
+  if (!positiveInt(item.id)) throw new Diagnostic(`Expected a positive account ID at ${where}.id.`);
+  if (!login(item.login)) throw new Diagnostic(`Expected a Forgejo username at ${where}.login.`);
   return { id: item.id, login: item.login.toLowerCase() };
 }
 function repoPath(value) {
   return typeof value === "string" && !value.includes("\0") && value.split("/").every((part) => part !== "" && part !== "." && part !== "..");
 }
 function keys(value, allowed, where) {
-  if (Object.keys(value).some((key) => !allowed.includes(key))) throw new Error(`Unknown key in ${where}.`);
+  if (Object.keys(value).some((key) => !allowed.includes(key))) {
+    throw new Diagnostic(`Unknown key in ${where}. Allowed keys: ${allowed.join(", ")}.`);
+  }
 }
 function owners(value, where) {
-  if (!Array.isArray(value) || !value.length) throw new Error(`Expected a non-empty owner list in ${where}.`);
-  return value.map((owner) => {
+  if (!Array.isArray(value) || !value.length) throw new Diagnostic(`Expected a non-empty owner list in ${where}.`);
+  return value.map((owner, index) => {
     if (positiveInt(owner)) return owner;
     if (login(owner)) return owner.toLowerCase();
-    throw new Error(`Invalid owner in ${where}. Use a username or a positive account ID.`);
+    throw new Diagnostic(`Invalid owner #${index + 1} in ${where}. Use a username or a positive account ID.`);
   });
 }
 function parsePolicy(text) {
-  if (Buffer.byteLength(text) > 64 * 1024) throw new Error("Owner policy exceeds 64 KiB.");
+  if (Buffer.byteLength(text) > 64 * 1024) throw new Diagnostic("Owner policy exceeds 64 KiB.");
+  const document = (0, import_yaml.parseDocument)(text, { uniqueKeys: true });
+  const problem = document.errors[0] ?? document.warnings[0];
+  if (problem) {
+    const position = problem.linePos?.[0];
+    const location = position ? ` at line ${position.line}, column ${position.col}` : "";
+    throw new Diagnostic(`Invalid YAML in owner policy (${problem.code})${location}.`);
+  }
   let parsed;
   try {
-    const document = (0, import_yaml.parseDocument)(text, { uniqueKeys: true });
-    if (document.errors.length || document.warnings.length) throw new Error("Invalid YAML.");
     parsed = document.toJS({ maxAliasCount: 0 });
   } catch {
-    throw new Error("Invalid YAML in owner policy.");
+    throw new Diagnostic("Cannot read owner policy YAML values. Use plain values without aliases.");
   }
-  const root = record(parsed);
+  const root = record(parsed, "owner policy");
   keys(root, ["owners", "default", "rules"], "owner policy");
-  if (root.default !== void 0 && root.default !== "owner") throw new Error("Only default: owner is supported.");
+  if (root.default !== void 0 && root.default !== "owner") throw new Diagnostic("Only default: owner is supported.");
   const entries = root.rules === void 0 ? [] : root.rules;
-  if (!Array.isArray(entries)) throw new Error("Expected a list of rules.");
+  if (!Array.isArray(entries)) throw new Diagnostic("Expected a list at owner policy rules.");
   const rules = entries.map((entry, index) => {
     const where = `rule ${index + 1}`;
-    const rule = record(entry);
+    const rule = record(entry, where);
     keys(rule, ["path", "review", "owners"], where);
     if (!repoPath(rule.path) || /[\\[\]{}\u0000-\u001f]/u.test(rule.path) || rule.path.split("/").some((part) => part !== "**" && part.includes("**"))) {
-      throw new Error(`Invalid path glob in ${where}.`);
+      throw new Diagnostic(`Invalid path glob in ${where}. Use a relative path with *, ?, or full ** segments.`);
     }
-    if (rule.review !== "owner" && rule.review !== "ci-only") throw new Error(`Invalid review mode in ${where}.`);
-    if (rule.review === "ci-only" && rule.owners !== void 0) throw new Error(`Unexpected owners in ${where}.`);
+    if (rule.review !== "owner" && rule.review !== "ci-only") throw new Diagnostic(`Invalid review mode in ${where}. Use owner or ci-only.`);
+    if (rule.review === "ci-only" && rule.owners !== void 0) throw new Diagnostic(`Unexpected owners in ${where}. Remove owners from ci-only rules.`);
     const pattern = rule.path.replace(/[()|]/g, "\\$&");
     return {
       matches: (0, import_picomatch.default)(pattern, { dot: true, nonegate: true, noextglob: true, nobrace: true, windows: false }),
@@ -9208,7 +9234,7 @@ function uncoveredPaths(policy, paths, supporters2) {
   const identities = new Set(supporters2.flatMap(({ id, login: login2 }) => [id, login2]));
   const uncovered = [];
   for (const path of new Set(paths)) {
-    if (!repoPath(path)) throw new Error("Invalid changed path.");
+    if (!repoPath(path)) throw new Diagnostic("Invalid changed path.");
     const rule = path === POLICY_PATH ? void 0 : policy.rules.findLast((rule2) => rule2.matches(path));
     if (rule?.review === "ci-only") continue;
     const eligible = rule?.owners ?? policy.owners;
@@ -9219,27 +9245,35 @@ function uncoveredPaths(policy, paths, supporters2) {
 
 // src/forgejo.ts
 var SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+var REQUEST_TIMEOUT = 3e4;
+var MAX_PAGES = 1e3;
 function sha(value) {
   return typeof value === "string" && SHA.test(value);
 }
 function pull(value, number) {
-  const row = record(value);
-  const base = record(row.base);
-  const head = record(row.head);
-  if (row.number !== number || row.state !== "open" || !sha(base.sha) || !sha(head.sha) || typeof base.ref !== "string" || !base.ref) throw new Error("Expected an open PR with a base and head revision.");
-  return { author: account(row.user), head: head.sha, base: base.sha, baseRef: base.ref };
+  const row = record(value, "PR response");
+  if (row.number !== number) throw new Diagnostic("PR response number does not match the requested PR.");
+  if (row.state !== "open") throw new Diagnostic("Expected an open PR. Check whether the PR was closed or merged.");
+  const base = record(row.base, "PR base");
+  const head = record(row.head, "PR head");
+  if (!sha(base.sha)) throw new Diagnostic("Expected a commit SHA at PR base.sha.");
+  if (!sha(head.sha)) throw new Diagnostic("Expected a commit SHA at PR head.sha.");
+  if (typeof base.ref !== "string" || !base.ref) throw new Diagnostic("Expected a target branch at PR base.ref.");
+  return { author: account(row.user, "PR user"), head: head.sha, base: base.sha, baseRef: base.ref };
 }
 function changedPaths(rows) {
   const seen = /* @__PURE__ */ new Set();
   const paths = /* @__PURE__ */ new Set();
-  for (const value of rows) {
-    const { filename, status, previous_filename: previous } = record(value);
-    if (!repoPath(filename) || seen.has(filename)) throw new Error("Missing or duplicate changed file.");
+  for (const [index, value] of rows.entries()) {
+    const where = `changed file #${index + 1}`;
+    const { filename, status, previous_filename: previous } = record(value, where);
+    if (!repoPath(filename)) throw new Diagnostic(`Missing or invalid filename in ${where}.`);
+    if (seen.has(filename)) throw new Diagnostic(`Duplicate filename in ${where}.`);
     seen.add(filename);
-    if (status !== "renamed" && status !== "added" && status !== "deleted" && status !== "changed" && status !== "unchanged" && status !== "copied") throw new Error("Unknown changed-file status.");
+    if (status !== "renamed" && status !== "added" && status !== "deleted" && status !== "changed" && status !== "unchanged" && status !== "copied") throw new Diagnostic(`Unknown changed-file status in ${where}.`);
     paths.add(filename);
     if (status === "renamed") {
-      if (!repoPath(previous) || previous === filename) throw new Error("Missing original path for a rename.");
+      if (!repoPath(previous) || previous === filename) throw new Diagnostic(`Expected a distinct original path (previous_filename) for rename in ${where}.`);
       paths.add(previous);
     }
   }
@@ -9248,19 +9282,27 @@ function changedPaths(rows) {
 function supporters(author, head, rows) {
   const latest = /* @__PURE__ */ new Map();
   const seen = /* @__PURE__ */ new Set();
-  for (const value of rows) {
-    const row = record(value);
-    if (!positiveInt(row.id) || seen.has(row.id)) throw new Error("Missing or duplicate review ID.");
+  for (const [index, value] of rows.entries()) {
+    const where = `review row #${index + 1}`;
+    const row = record(value, where);
+    if (!positiveInt(row.id)) throw new Diagnostic(`Missing or invalid review ID in ${where}.`);
+    if (seen.has(row.id)) throw new Diagnostic(`Duplicate review ID ${row.id} in ${where}.`);
     const id = row.id;
     seen.add(id);
     if (row.state === "COMMENT" || row.state === "PENDING" || row.state === "REQUEST_REVIEW") continue;
     if (row.state !== "APPROVED" && row.state !== "REQUEST_CHANGES" && row.state !== "") {
-      throw new Error("Unknown review state.");
+      throw new Diagnostic(`Unknown review state for review ID ${id}.`);
     }
     if (row.state === "") continue;
-    const reviewer = account(row.user);
+    const reviewer = account(row.user, `review ID ${id} user`);
     const time = typeof row.updated_at === "string" ? Date.parse(row.updated_at) : NaN;
-    if (!Number.isFinite(time) || !sha(row.commit_id) || typeof row.dismissed !== "boolean" || typeof row.stale !== "boolean") throw new Error("Incomplete voting review.");
+    const invalid = [
+      !Number.isFinite(time) && "updated_at",
+      !sha(row.commit_id) && "commit_id",
+      typeof row.dismissed !== "boolean" && "dismissed",
+      typeof row.stale !== "boolean" && "stale"
+    ].filter(Boolean);
+    if (invalid.length) throw new Diagnostic(`Incomplete voting review ID ${id}. Missing or invalid fields: ${invalid.join(", ")}.`);
     const prior = latest.get(reviewer.id);
     const approved = row.state === "APPROVED" && row.commit_id === head && !row.dismissed && !row.stale;
     if (!prior || time > prior.time || time === prior.time && !approved && prior.approved) {
@@ -9269,102 +9311,185 @@ function supporters(author, head, rows) {
   }
   return [author, ...[...latest.values()].filter((review) => review.approved).map((review) => review.reviewer)];
 }
+function transportError(stage, phase, signal, error) {
+  if (signal.aborted) return new Diagnostic(`${stage}: ${phase} timed out after ${REQUEST_TIMEOUT / 1e3} seconds. Check Forgejo availability and rerun.`);
+  const cause = error instanceof Error ? error.cause : void 0;
+  const code = systemCode(cause, [
+    "ECONNREFUSED",
+    "ECONNRESET",
+    "ENOTFOUND",
+    "EAI_AGAIN",
+    "ENETUNREACH",
+    "ETIMEDOUT",
+    "UND_ERR_SOCKET",
+    "UND_ERR_CONNECT_TIMEOUT",
+    "ERR_INVALID_CHAR",
+    "CERT_HAS_EXPIRED",
+    "DEPTH_ZERO_SELF_SIGNED_CERT",
+    "SELF_SIGNED_CERT_IN_CHAIN",
+    "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    "ERR_TLS_CERT_ALTNAME_INVALID"
+  ]);
+  return new Diagnostic(`${stage}: ${phase} failed${code ? ` (${code})` : ""}. Check the API URL and runner connectivity.`);
+}
+function httpHint(status, policy) {
+  if (status >= 300 && status < 400) return "Redirects are not followed. Use the canonical Forgejo API URL.";
+  if (status === 401 || status === 403) return "Check the token is valid and has repository and pull request read access.";
+  if (status === 404 && policy) return `Ensure ${POLICY_PATH} exists at the pinned base revision and the token can read it.`;
+  if (status === 404) return "Check the API URL, repository and PR exist, and the token can read them.";
+  if (status === 429) return "Forgejo rate-limited the request. Wait and rerun.";
+  if (status >= 500) return "Check Forgejo or its proxy for service errors, then rerun.";
+  return "Check Forgejo or proxy logs for the failed request.";
+}
+function parseJSON(body, stage) {
+  try {
+    return JSON.parse(body);
+  } catch {
+    throw new Diagnostic(`${stage}: Expected JSON from Forgejo. Check whether a proxy or login page intercepted the request.`);
+  }
+}
 var Forgejo = class {
   api;
   prefix;
   token;
   constructor(api, repository, token) {
-    this.api = new URL(api.endsWith("/") ? api : `${api}/`);
-    if (!["https:", "http:"].includes(this.api.protocol) || this.api.username || this.api.password || this.api.search || this.api.hash || !this.api.pathname.endsWith("/api/v1/")) {
-      throw new Error("Expected a Forgejo API URL ending in /api/v1.");
+    const parsed = URL.parse(api);
+    if (!parsed || !["https:", "http:"].includes(parsed.protocol) || parsed.username || parsed.password || /[?#]/.test(parsed.href) || !/\/api\/v1\/?$/.test(parsed.pathname)) {
+      throw new Diagnostic("Expected a Forgejo API URL ending in /api/v1 without credentials, query, or fragment. Check the runner API URL.");
     }
-    if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || !repoPath(repository)) throw new Error("Invalid repository name.");
+    if (!parsed.pathname.endsWith("/")) parsed.pathname += "/";
+    this.api = parsed;
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || !repoPath(repository)) {
+      throw new Diagnostic("Expected an owner/repository name. Check FORGEJO_REPOSITORY or GITHUB_REPOSITORY.");
+    }
     this.prefix = `repos/${repository.split("/").map(encodeURIComponent).join("/")}`;
-    if (!token) throw new Error("A read-only Forgejo token is required.");
+    if (!token.trim()) throw new Diagnostic("A read-only Forgejo token is required. Set the token input from a repository secret.");
+    if (/[^\x21-\x7e]/.test(token)) throw new Diagnostic("The token input contains whitespace or invalid characters. Check the configured secret.");
     this.token = token;
   }
-  async get(resource, query = {}) {
+  async get(resource, stage, query = {}) {
     const url = new URL(`${this.prefix}/${resource}`, this.api);
     url.search = new URLSearchParams(query).toString();
-    const response = await fetch(url, {
-      headers: { Authorization: `token ${this.token}` },
-      redirect: "error",
-      signal: AbortSignal.timeout(3e4)
-    });
-    if (!response.ok) throw new Error(`Forgejo ${resource} returned HTTP ${response.status}.`);
-    return response;
+    const signal = AbortSignal.timeout(REQUEST_TIMEOUT);
+    let response;
+    try {
+      response = await fetch(url, { headers: { Authorization: `token ${this.token}` }, redirect: "manual", signal });
+    } catch (error) {
+      throw transportError(stage, "Forgejo request", signal, error);
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {
+      });
+      throw new Diagnostic(`${stage}: Forgejo returned HTTP ${response.status}. ${httpHint(response.status, resource === `raw/${POLICY_PATH}`)}`);
+    }
+    try {
+      return { body: await response.text(), headers: response.headers };
+    } catch (error) {
+      throw transportError(stage, "Reading the Forgejo response body", signal, error);
+    }
   }
-  async list(resource) {
+  async list(resource, reviews = false) {
     const rows = [];
     let total;
-    for (let page = 1; page <= 1e3; page++) {
-      const response = await this.get(resource, { page: String(page), limit: "50" });
-      const raw = response.headers.get("X-Total-Count");
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const stage = `${resource} page ${page}`;
+      const { body, headers } = await this.get(resource, stage, { page: String(page), limit: reviews ? "1" : "50" });
+      const raw = headers.get("X-Total-Count");
       const count = raw !== null && /^\d+$/.test(raw) ? Number(raw) : NaN;
-      const items = await response.json();
-      if (!Array.isArray(items) || !Number.isSafeInteger(count) || total !== void 0 && total !== count || rows.length + items.length > count || !items.length && rows.length < count) {
-        throw new Error(`Incomplete or inconsistent pagination for ${resource}.`);
-      }
+      const items = parseJSON(body, stage);
+      const invalid = (reason) => new Diagnostic(`${stage}: Incomplete or inconsistent pagination. ${reason}`);
+      if (!Array.isArray(items)) throw invalid("Expected a JSON array.");
+      if (!Number.isSafeInteger(count)) throw invalid("Missing or invalid X-Total-Count header.");
+      if (total !== void 0 && total !== count) throw invalid(`X-Total-Count changed from ${total} to ${count}. Rerun the check.`);
+      if (reviews && items.length > 1) throw invalid(`Expected at most 1 review, got ${items.length}.`);
+      if (reviews && count < page && items.length) throw invalid(`Received a review beyond the reported total of ${count}.`);
+      if (!reviews && rows.length + items.length > count) throw invalid(`Received more files than the reported total of ${count}.`);
+      if (!reviews && !items.length && rows.length < count) throw invalid(`Received an empty page after ${rows.length} of ${count} files.`);
       total = count;
       rows.push(...items);
-      if (rows.length === total) return rows;
+      if (reviews ? page >= total : rows.length === total) return rows;
     }
-    throw new Error(`Pagination limit reached for ${resource}.`);
+    throw new Diagnostic(`${resource}: Pagination limit reached (${MAX_PAGES} pages, ${rows.length} visible records read, ${total} reported).`);
   }
-  async reviews(resource) {
-    const rows = [];
-    let total;
-    for (let page = 1; page <= 1e3; page++) {
-      const response = await this.get(resource, { page: String(page), limit: "1" });
-      const raw = response.headers.get("X-Total-Count");
-      const count = raw !== null && /^\d+$/.test(raw) ? Number(raw) : NaN;
-      const items = await response.json();
-      if (!Array.isArray(items) || items.length > 1 || !Number.isSafeInteger(count) || total !== void 0 && total !== count || count < page && items.length) {
-        throw new Error(`Incomplete or inconsistent pagination for ${resource}.`);
-      }
-      total = count;
-      rows.push(...items);
-      if (page >= count) return rows;
-    }
-    throw new Error(`Pagination limit reached for ${resource}.`);
+  async snapshot(resource, number, phase) {
+    const stage = `${resource} (${phase} PR snapshot)`;
+    const { body } = await this.get(resource, stage);
+    const data = parseJSON(body, stage);
+    return at(stage, () => pull(data, number));
   }
   async evaluate(number, target) {
-    if (!positiveInt(number)) throw new Error("Invalid PR number.");
+    if (!positiveInt(number)) throw new Diagnostic("Invalid PR number.");
     const resource = `pulls/${number}`;
-    const before = pull(await (await this.get(resource)).json(), number);
-    if (before.baseRef !== target) throw new Error("PR target no longer matches the workflow event.");
+    const before = await this.snapshot(resource, number, "initial");
+    if (before.baseRef !== target) throw new Diagnostic(`PR #${number} target no longer matches the workflow event. Run the check from a fresh PR event.`);
+    const policyStage = `PR #${number} base policy ${POLICY_PATH} at ${before.base}`;
     const [policy, files, reviews] = await Promise.all([
-      this.get(`raw/${POLICY_PATH}`, { ref: before.base }).then((response) => response.text()).then(parsePolicy),
-      this.list(`${resource}/files`).then(changedPaths),
-      this.reviews(`${resource}/reviews`).then((rows) => supporters(before.author, before.head, rows))
+      this.get(`raw/${POLICY_PATH}`, policyStage, { ref: before.base }).then(({ body }) => at(policyStage, () => parsePolicy(body))),
+      this.list(`${resource}/files`).then((rows) => at(`${resource}/files`, () => changedPaths(rows))),
+      this.list(`${resource}/reviews`, true).then((rows) => at(`${resource}/reviews`, () => supporters(before.author, before.head, rows)))
     ]);
-    const after = pull(await (await this.get(resource)).json(), number);
-    if (after.head !== before.head || after.base !== before.base || after.baseRef !== before.baseRef || after.author.id !== before.author.id || after.author.login !== before.author.login) {
-      throw new Error("PR changed while evaluating owner coverage. Run the check again.");
-    }
-    return { number, head: before.head, base: before.base, paths: files.length, uncovered: uncoveredPaths(policy, files, reviews) };
+    const after = await this.snapshot(resource, number, "final");
+    const changed = [
+      after.head !== before.head && "head SHA",
+      after.base !== before.base && "base SHA",
+      after.baseRef !== before.baseRef && "target branch",
+      (after.author.id !== before.author.id || after.author.login !== before.author.login) && "author"
+    ].filter(Boolean);
+    if (changed.length) throw new Diagnostic(`PR changed while evaluating owner coverage for #${number}: ${changed.join(", ")}. Run the check again.`);
+    return {
+      number,
+      head: before.head,
+      base: before.base,
+      target: before.baseRef,
+      paths: files.length,
+      uncovered: at(`PR #${number} path coverage`, () => uncoveredPaths(policy, files, reviews))
+    };
   }
 };
 
 // src/main.ts
+async function readEvent(path) {
+  let text;
+  try {
+    text = await (0, import_promises.readFile)(path, "utf8");
+  } catch (error) {
+    const code = systemCode(error, ["ENOENT", "EACCES", "EPERM", "EISDIR", "ENOTDIR", "ELOOP", "EIO"]);
+    throw new Diagnostic(`Cannot read the workflow event file${code ? ` (${code})` : ""}. Check the runner's event path and permissions.`);
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Diagnostic("The workflow event file is not valid JSON. Check the runner-provided event payload.");
+  }
+}
 async function main() {
   const env = process.env;
   const mode = env.OWNERS_MODE ?? "report";
-  if (mode !== "report" && mode !== "enforce") throw new Error("Owner coverage mode must be report or enforce.");
+  if (mode !== "report" && mode !== "enforce") throw new Diagnostic("Owner coverage mode must be report or enforce.");
   const eventPath = env.FORGEJO_EVENT_PATH || env.GITHUB_EVENT_PATH;
   const repo = env.FORGEJO_REPOSITORY || env.GITHUB_REPOSITORY;
   const server = env.FORGEJO_SERVER_URL || env.GITHUB_SERVER_URL;
   const api = env.FORGEJO_API_URL || env.GITHUB_API_URL || server && `${server.replace(/\/$/, "")}/api/v1`;
   const eventName = env.FORGEJO_EVENT_NAME || env.GITHUB_EVENT_NAME;
-  if (eventName !== "pull_request_target") throw new Error("Run this action on pull_request_target.");
-  if (!eventPath || !repo || !api) throw new Error("Missing Forgejo Actions context.");
-  const event = record(JSON.parse(await (0, import_promises.readFile)(eventPath, "utf8")));
-  const pr = record(event.pull_request);
+  if (eventName !== "pull_request_target") throw new Diagnostic("Run this action on pull_request_target. Check FORGEJO_EVENT_NAME or GITHUB_EVENT_NAME.");
+  if (!eventPath || !repo || !api) {
+    const missing = [
+      !eventPath && "FORGEJO_EVENT_PATH or GITHUB_EVENT_PATH",
+      !repo && "FORGEJO_REPOSITORY or GITHUB_REPOSITORY",
+      !api && "FORGEJO_API_URL or GITHUB_API_URL (or a server URL)"
+    ].filter(Boolean);
+    throw new Diagnostic(`Missing Forgejo Actions context: ${missing.join("; ")}.`);
+  }
+  const client = new Forgejo(api, repo, env.OWNERS_TOKEN ?? "");
+  const payload = await readEvent(eventPath);
+  const event = record(payload, "workflow event");
+  const pr = record(event.pull_request, "workflow event pull_request");
   const number = pr.number;
-  const target = record(pr.base).ref;
-  if (!positiveInt(number) || typeof target !== "string" || !target) throw new Error("Missing PR number or target branch.");
-  const result = await new Forgejo(api, repo, env.OWNERS_TOKEN ?? "").evaluate(number, target);
-  console.log(`Owner coverage (${mode}) for PR #${result.number}, head ${result.head}, target ${result.base}:`);
+  const target = record(pr.base, "workflow event pull_request.base").ref;
+  if (!positiveInt(number)) throw new Diagnostic("Expected a positive integer at workflow event pull_request.number.");
+  if (typeof target !== "string" || !target) throw new Diagnostic("Expected a non-empty target branch at workflow event pull_request.base.ref.");
+  const result = await client.evaluate(number, target);
+  console.log(`Owner coverage (${mode}) for PR #${result.number}, head ${result.head}, target ${JSON.stringify(result.target)} (base ${result.base}):`);
   if (!result.uncovered.length) {
     console.log(`All ${result.paths} paths are covered or CI-only.`);
   } else {
@@ -9377,6 +9502,6 @@ async function main() {
   }
 }
 main().catch((error) => {
-  console.error(`Owner coverage could not be evaluated: ${JSON.stringify(error instanceof Error ? error.message : "Unknown error.")}`);
+  console.error(`Owner coverage could not be evaluated: ${detail(error)}`);
   process.exitCode = 1;
 });
