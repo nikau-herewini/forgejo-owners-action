@@ -1,6 +1,6 @@
 # Forgejo Owners Action
 
-Report which paths in a Forgejo pull request still need an owner's approval. The action uses path rules and review metadata only. It does not inspect changed file contents, run PR code, write PR comments, or merge anything.
+Check which paths in a Forgejo pull request still need an owner's approval, and optionally fail the CI job. The action uses path rules and review metadata only. It does not inspect changed file contents, run PR code, write PR comments, or merge anything.
 
 ## Set up a repository
 
@@ -22,6 +22,7 @@ jobs:
       - uses: https://github.com/nikau-herewini/forgejo-owners-action@REPLACE_WITH_FULL_COMMIT_SHA
         with:
           token: ${{ secrets.OWNERS_READ_TOKEN }}
+          mode: report # Change to enforce to fail the job on uncovered paths.
 ~~~
 
 Replace the commit placeholder before use. Adjust the runner label if needed. The job needs Bash and Node.js 22 or later. Use a dedicated Forgejo token with read access to the repository and PRs; the action makes only GET requests. Keep PR branch code out of this job. Run normal build and test checks separately.
@@ -46,11 +47,13 @@ rules:
 - Changes to `.forgejo/owners.yml` itself always need a top-level owner. Deletions count, and both sides of a rename are checked.
 - A path needing review is covered by an eligible PR author or by an eligible reviewer with an active approval on the current head. Different people can cover different paths. Stale, dismissed, and superseded reviews are not counted.
 
-## Read the report
+## Choose how the check behaves
 
-Open the job log. It lists paths that still need owner approval and the eligible owners. Uncovered paths do not fail this report-only action. A missing or invalid policy, inconsistent API data, or an evaluation error fails the step rather than reporting coverage.
+The job log lists paths that still need approval and their eligible owners. `mode: report` is the default and does not fail on uncovered paths. `mode: enforce` fails the job if any path is uncovered. Invalid modes, invalid or missing policies, and evaluation errors fail the step in either mode. Do not set `continue-on-error` on a job you want to enforce.
 
-The example workflow runs on PR updates, not on review changes. Rerun the job after a review to refresh the report. A commit status is not proof of current approval for a particular PR, so do not use this report in place of required merge-time review.
+The example runs on PR updates, not on review changes. Rerun the job after an approval or dismissal to refresh the result. If another job in the same workflow must wait for owner coverage, give it `needs: owners`.
+
+Failing the CI job does not configure merge protection. Before requiring the check in Forgejo, verify that the expected status is attached to the PR head and that a missing result blocks merging. A commit status is not proof of current approval for a particular PR; keep native review requirements if Forgejo cannot enforce freshness and PR identity.
 
 ## Develop locally
 

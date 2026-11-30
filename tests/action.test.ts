@@ -11,7 +11,10 @@ const run = promisify(execFile);
 const base = 'b'.repeat(40);
 const head = 'a'.repeat(40);
 
-async function fixture(mode: 'ok' | 'incomplete' | 'moving') {
+async function fixture(
+  mode: 'ok' | 'incomplete' | 'moving',
+  options: { actionMode?: string; rootApproval?: 'active' | 'dismissed' } = {},
+) {
   const dir = await mkdtemp(join(tmpdir(), 'forgejo-owners-test-'));
   const event = join(dir, 'event.json');
   await writeFile(event, JSON.stringify({ pull_request: { number: 17, base: { ref: 'main' } } }));
@@ -36,9 +39,13 @@ async function fixture(mode: 'ok' | 'incomplete' | 'moving') {
       if (url.searchParams.get('page') === '1') list(2, [{ filename: 'ops/service.yml', status: 'changed' }]);
       else list(2, mode === 'incomplete' ? [] : [{ filename: 'docs/notes.md', status: 'added' }]);
     } else if (path === 'pulls/17/reviews' && url.searchParams.get('limit') === '1') {
-      if (url.searchParams.get('page') === '1') list(2, []); // Forgejo hid another user's draft review.
-      else list(2, [{ id: 20, state: 'APPROVED', user: { id: 11, login: 'operator' }, commit_id: head,
+      const count = options.rootApproval ? 3 : 2;
+      const page = url.searchParams.get('page');
+      if (page === '1') list(count, []); // Forgejo hid another user's draft review.
+      else if (page === '2') list(count, [{ id: 20, state: 'APPROVED', user: { id: 11, login: 'operator' }, commit_id: head,
         updated_at: '2025-01-01T00:00:00Z', dismissed: false, stale: false }]);
+      else list(count, [{ id: 21, state: 'APPROVED', user: { id: 12, login: 'root-owner' }, commit_id: head,
+        updated_at: '2025-01-01T00:00:00Z', dismissed: options.rootApproval === 'dismissed', stale: false }]);
     } else res.writeHead(404).end();
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -49,6 +56,7 @@ async function fixture(mode: 'ok' | 'incomplete' | 'moving') {
       env: {
         FORGEJO_EVENT_NAME: 'pull_request_target', FORGEJO_EVENT_PATH: event, FORGEJO_REPOSITORY: 'example/demo',
         FORGEJO_API_URL: 'http://127.0.0.1:' + address.port + '/forge/api/v1', OWNERS_TOKEN: 'fixture-token',
+        OWNERS_MODE: options.actionMode,
       },
       timeout: 5000,
     });
@@ -69,7 +77,23 @@ test('bundled action reads the pinned base policy and reports coverage across al
   assert.ok(requests.some(path => path.endsWith('reviews?page=2&limit=1')));
 });
 
+test('enforce fails for missing or dismissed approval and passes after active approval', async () => {
+  for (const rootApproval of [undefined, 'dismissed'] as const) {
+    await assert.rejects(fixture('ok', { actionMode: 'enforce', rootApproval }),
+      { code: 1, stdout: /needs? owner approval/, stderr: /Owner coverage failed/ });
+  }
+  const { stdout, stderr } = await fixture('ok', { actionMode: 'enforce', rootApproval: 'active' });
+  assert.match(stdout, /All 2 paths are covered or CI-only/);
+  assert.equal(stderr, '');
+});
+
+test('an unknown enforcement mode does not silently become report-only', async () => {
+  await assert.rejects(fixture('ok', { actionMode: 'enfore' }),
+    { code: 1, stderr: /Owner coverage mode must be report or enforce/ });
+});
+
 test('bundled action reports no coverage result for incomplete or changing data', async () => {
   await assert.rejects(fixture('incomplete'), /Incomplete or inconsistent pagination/);
+  await assert.rejects(fixture('incomplete', { actionMode: 'enforce' }), /Incomplete or inconsistent pagination/);
   await assert.rejects(fixture('moving'), /PR changed while evaluating/);
 });

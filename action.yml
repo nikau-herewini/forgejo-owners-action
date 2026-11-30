@@ -1,6 +1,9 @@
 name: Forgejo Owners
-description: Report path-based owner coverage for a Forgejo pull request
+description: Check path-based owner coverage for a Forgejo pull request
 inputs:
+  mode:
+    description: Use report to log uncovered paths or enforce to also fail the job
+    default: report
   token:
     description: Forgejo token with read access to the target repository
     required: true
@@ -11,5 +14,6 @@ runs:
       shell: bash
       env:
         OWNERS_TOKEN: ${{ inputs.token }}
+        OWNERS_MODE: ${{ inputs.mode }}
         OWNERS_ACTION_DIR: ${{ github.action_path }}
       run: node "$OWNERS_ACTION_DIR/dist/index.cjs"
