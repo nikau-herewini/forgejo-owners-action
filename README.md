@@ -51,6 +51,13 @@ rules:
 
 The job log lists paths that still need approval and their eligible owners. `mode: report` is the default and does not fail on uncovered paths. `mode: enforce` fails the job if any path is uncovered. Invalid modes, invalid or missing policies, and evaluation errors fail the step in either mode. Do not set `continue-on-error` on a job you want to enforce.
 
+### Troubleshoot a failed check
+
+- `Owner coverage failed` means the check completed in enforce mode. The listed paths still need approval on the current head.
+- `Owner coverage could not be evaluated` means the action could not reach a coverage decision. Both modes fail in this case. Fix the first error shown and rerun.
+- API errors identify the PR endpoint or policy revision and, for paginated requests, the page. For a policy 404, check that `.forgejo/owners.yml` exists at the logged base commit and the token can read it. For invalid YAML, check the reported line and column when available.
+- Error logs omit tokens, raw API and event payloads, and redirect destinations. For transport or server errors, check runner connectivity and Forgejo or reverse proxy logs.
+
 The example runs on PR updates, not on review changes. Rerun the job after an approval or dismissal to refresh the result. If another job in the same workflow must wait for owner coverage, give it `needs: owners`.
 
 Failing the CI job does not configure merge protection. Before requiring the check in Forgejo, verify that the expected status is attached to the PR head and that a missing result blocks merging. A commit status is not proof of current approval for a particular PR; keep native review requirements if Forgejo cannot enforce freshness and PR identity.
