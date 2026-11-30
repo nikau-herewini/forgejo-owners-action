@@ -1,0 +1,35 @@
+{
+  "name": "forgejo-owners-action",
+  "version": "0.1.0",
+  "description": "Path-based owner coverage for Forgejo pull requests",
+  "scripts": {
+    "test": "npm run build && node --experimental-strip-types --test tests/*.test.ts",
+    "build": "esbuild src/main.ts --bundle --platform=node --target=node22 --format=cjs --outfile=dist/index.cjs --legal-comments=eof",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm test"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nikau-herewini/forgejo-owners-action.git"
+  },
+  "license": "MIT",
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/nikau-herewini/forgejo-owners-action/issues"
+  },
+  "homepage": "https://github.com/nikau-herewini/forgejo-owners-action#readme",
+  "dependencies": {
+    "picomatch": "^4.0.7",
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "@types/picomatch": "^4.0.3",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
+  },
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  }
+}
