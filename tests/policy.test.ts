@@ -57,6 +57,17 @@ test('only a current, active, non-superseded vote adds a supporter', () => {
     submitted_at: '2025-01-01T09:00:00Z', updated_at: '2025-01-01T11:00:00Z' })]), [contributor]);
 });
 
+test('dismissal timestamps do not mask an active vote; conflicting active votes fail closed', () => {
+  const active = vote({ id: 3 });
+  const dismissed = vote({ id: 2, dismissed: true, commit_id: 'b'.repeat(40) });
+  const objection = vote({ id: 4, state: 'REQUEST_CHANGES' });
+  for (const votes of [[dismissed, active], [active, dismissed]]) {
+    assert.deepEqual(supporters(contributor, head, votes), [contributor, ops]);
+    assert.deepEqual(supporters(contributor, head, [objection, ...votes]), [contributor]);
+    assert.deepEqual(supporters(contributor, head, [...votes, objection]), [contributor]);
+  }
+});
+
 test('glob punctuation never broadens an exemption into regex alternation', () => {
   const literal = parsePolicy('owners: [root-user]\nrules: [{path: "docs/(a|b).md", review: ci-only}]');
   assert.deepEqual(uncoveredPaths(literal, ['docs/(a|b).md', 'docs/a.md', 'docs/b.md'], [contributor])

@@ -9303,8 +9303,9 @@ function supporters(author, head, rows) {
       typeof row.stale !== "boolean" && "stale"
     ].filter(Boolean);
     if (invalid.length) throw new Diagnostic(`Incomplete voting review ID ${id}. Missing or invalid fields: ${invalid.join(", ")}.`);
+    if (row.dismissed) continue;
     const prior = latest.get(reviewer.id);
-    const approved = row.state === "APPROVED" && row.commit_id === head && !row.dismissed && !row.stale;
+    const approved = row.state === "APPROVED" && row.commit_id === head && !row.stale;
     if (!prior || time > prior.time || time === prior.time && !approved && prior.approved) {
       latest.set(reviewer.id, { time, reviewer, approved });
     }
